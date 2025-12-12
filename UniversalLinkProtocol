@@ -1,0 +1,756 @@
+#!/usr/bin/env node
+/**
+ * FILEBRIGG ULP — single-script, always-seeding, globally searchable, zero-config rendezvous
+ * Authorship/IP: Alexis Eleanor Fagan (aka Alexander Edward Brygider). All rights reserved.
+ *
+ * Run:
+ *   npm i ws
+ *   node filebrigg-ulp.js
+ *
+ * Recommended:
+ *   Put behind TLS (nginx/caddy) so browser can use Service Worker + wss.
+ */
+
+import http from "http";
+import { WebSocketServer } from "ws";
+import url from "url";
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
+
+const PORT = process.env.PORT || 8788;
+const DATA_DIR = process.env.ULP_DATA_DIR || path.join(process.cwd(), "ulp_data");
+const CHUNK_DIR = path.join(DATA_DIR, "chunks_sha256");
+const MAN_DIR = path.join(DATA_DIR, "manifests_sha256");
+
+fs.mkdirSync(CHUNK_DIR, { recursive: true });
+fs.mkdirSync(MAN_DIR, { recursive: true });
+
+function send(res, code, body, headers = {}) {
+  res.writeHead(code, { ...headers });
+  res.end(body);
+}
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function safeHex64(s) {
+  return typeof s === "string" && /^[a-f0-9]{64}$/i.test(s);
+}
+
+/* =========================
+   One-file ULP HTML client
+   - Uses same-origin relay by default:
+       wss://filebrigg.com/ulp-rendezvous
+   - Always seeding via Service Worker + IndexedDB
+   - CRDT global index + local search
+   - Upload -> #m=<manifestHash> link
+   ========================= */
+const ULP_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>filebrigg — ULP</title>
+<style>
+  body{background:#0b0c15;color:#c0c0c0;font-family:ui-monospace,Menlo,Consolas,monospace;padding:14px}
+  input,button{padding:10px;background:#151621;color:#c0c0c0;border:1px solid #2d2f45;border-radius:10px}
+  button{cursor:pointer}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:10px 0}
+  .grow{flex:1;min-width:240px}
+  a{color:#00f0ff}
+  .muted{opacity:.75}
+  video,audio{max-width:100%}
+</style>
+</head>
+<body>
+<div class="row">
+  <input id="q" class="grow" placeholder="Search (global index)…" />
+  <button id="uploadBtn">Upload</button>
+</div>
+
+<div class="row">
+  <input id="openInput" class="grow" placeholder="Paste ULP link / sha256:<hash> / <hash>" />
+  <button id="openBtn">Open</button>
+</div>
+
+<div id="out"></div>
+<input id="file" type="file" style="display:none" />
+
+<script>
+/* Authorship/IP: Alexis Eleanor Fagan (aka Alexander Edward Brygider). All rights reserved. */
+
+const DB_NAME = "ulp-db-v3";
+const STORE_CHUNKS = "chunks_sha256";
+const STORE_MANIFESTS = "manifests_sha256";
+const STORE_CRDT = "crdt_library";
+const STORE_EVENTS = "crdt_events";
+const CHUNK_SIZE = 1024 * 1024;
+
+function openDB(){
+  return new Promise((resolve, reject)=>{
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore(STORE_CHUNKS);
+      db.createObjectStore(STORE_MANIFESTS);
+      db.createObjectStore(STORE_CRDT);
+      db.createObjectStore(STORE_EVENTS); // out-of-line keys (fixes your prior error)
+    };
+    req.onsuccess = ()=>resolve(req.result);
+    req.onerror = ()=>reject(req.error);
+  });
+}
+async function idbGet(store, key){
+  const db = await openDB();
+  return new Promise((resolve)=>{
+    const req = db.transaction(store,"readonly").objectStore(store).get(key);
+    req.onsuccess = ()=>resolve(req.result ?? null);
+    req.onerror = ()=>resolve(null);
+  });
+}
+async function idbPut(store, key, val){
+  const db = await openDB();
+  return new Promise((resolve, reject)=>{
+    const req = db.transaction(store,"readwrite").objectStore(store).put(val, key);
+    req.onsuccess = ()=>resolve(true);
+    req.onerror = ()=>reject(req.error);
+  });
+}
+
+async function sha256Hex(buf){
+  const h = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+function isHash64(s){ return /^[a-f0-9]{64}$/i.test(String(s||"")); }
+function encJson(obj){ return new TextEncoder().encode(JSON.stringify(obj)); }
+function decJson(buf){ return JSON.parse(new TextDecoder().decode(new Uint8Array(buf))); }
+function escapeHtml(s){
+  return String(s||"").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+/* ===== Always-seeding SW (same-origin) ===== */
+async function registerSW(){
+  if (!("serviceWorker" in navigator)) return;
+  const swCode = \`
+    const DB_NAME = \${JSON.stringify(DB_NAME)};
+    const STORE_CHUNKS = \${JSON.stringify(STORE_CHUNKS)};
+    const STORE_MANIFESTS = \${JSON.stringify(STORE_MANIFESTS)};
+    function openDB(){
+      return new Promise((resolve, reject)=>{
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onsuccess = ()=>resolve(req.result);
+        req.onerror = ()=>reject(req.error);
+      });
+    }
+    async function idbGet(store, key){
+      const db = await openDB();
+      return new Promise((resolve)=>{
+        const req = db.transaction(store,"readonly").objectStore(store).get(key);
+        req.onsuccess = ()=>resolve(req.result ?? null);
+        req.onerror = ()=>resolve(null);
+      });
+    }
+    async function idbPut(store, key, val){
+      const db = await openDB();
+      return new Promise((resolve)=>{
+        const req = db.transaction(store,"readwrite").objectStore(store).put(val, key);
+        req.onsuccess = ()=>resolve(true);
+        req.onerror = ()=>resolve(false);
+      });
+    }
+    self.addEventListener("install", e => self.skipWaiting());
+    self.addEventListener("activate", e => self.clients.claim());
+    self.addEventListener("fetch", event => {
+      const url = new URL(event.request.url);
+      const p = url.pathname;
+      const isChunk = p.startsWith("/ulp/sha256/");
+      const isMan = p.startsWith("/ulp/manifest/sha256/");
+      if (!isChunk && !isMan) return;
+      const hash = p.split("/").pop();
+      const store = isChunk ? STORE_CHUNKS : STORE_MANIFESTS;
+      event.respondWith((async()=>{
+        const cached = await idbGet(store, hash);
+        if (cached){
+          return new Response(cached, { headers: { "Content-Type": isMan ? "application/json; charset=utf-8" : "application/octet-stream" }});
+        }
+        const res = await fetch(event.request);
+        if (!res.ok) return res;
+        const buf = await res.clone().arrayBuffer();
+        await idbPut(store, hash, buf);
+        return new Response(buf, { headers: { "Content-Type": isMan ? "application/json; charset=utf-8" : "application/octet-stream" }});
+      })());
+    });
+  \`;
+  try{
+    const blob = new Blob([swCode], {type:"application/javascript"});
+    await navigator.serviceWorker.register(URL.createObjectURL(blob));
+  } catch {}
+}
+
+/* ===== Zero-config rendezvous ===== */
+const RELAYS = [
+  (() => {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    return \`\${proto}//\${location.host}/ulp-rendezvous\`;
+  })()
+];
+
+let rvWS=null, rvRoom=null;
+const rvId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random());
+let rvPeers = new Set();
+
+async function rvConnect(room){
+  rvRoom = room;
+  if (rvWS && rvWS.readyState === WebSocket.OPEN){
+    rvWS.send(JSON.stringify({ t:"join", room, id: rvId }));
+    return true;
+  }
+  for (const u of RELAYS){
+    try{
+      await new Promise((resolve, reject)=>{
+        const ws = new WebSocket(u);
+        const timer = setTimeout(()=>{ try{ws.close()}catch{} reject(new Error("timeout")); }, 1500);
+        ws.onopen = ()=>{ clearTimeout(timer); rvWS=ws;
+          ws.onmessage = (ev)=>{ try{ rvOn(JSON.parse(ev.data)); }catch{} };
+          ws.onclose = ()=>{ rvWS=null; };
+          ws.send(JSON.stringify({ t:"join", room, id: rvId }));
+          resolve(true);
+        };
+        ws.onerror = ()=>{ clearTimeout(timer); reject(new Error("ws error")); };
+      });
+      return true;
+    } catch {}
+  }
+  return false;
+}
+function rvSend(msg){
+  if (!rvWS || rvWS.readyState !== WebSocket.OPEN) return;
+  msg.room = rvRoom; msg.id = rvId;
+  rvWS.send(JSON.stringify(msg));
+}
+
+async function rvOn(msg){
+  if (!msg || msg.room !== rvRoom) return;
+  if (msg.id === rvId) return;
+
+  if (msg.t === "peers"){
+    rvPeers = new Set((msg.peers||[]).filter(x=>x!==rvId));
+    if (rvPeers.size>0 && (!dc || dc.readyState!=="open")) await ensurePeer(true);
+    return;
+  }
+  if (msg.t==="offer"){
+    await ensurePeer(false);
+    await pc.setRemoteDescription(msg.sdp);
+    const ans = await pc.createAnswer();
+    await pc.setLocalDescription(ans);
+    rvSend({ t:"answer", to: msg.id, sdp: pc.localDescription });
+    return;
+  }
+  if (msg.t==="answer"){
+    if (msg.to!==rvId) return;
+    if (!pc) return;
+    await pc.setRemoteDescription(msg.sdp);
+    return;
+  }
+  if (msg.t==="ice"){
+    if (!pc) return;
+    if (msg.to && msg.to!==rvId) return;
+    try{ await pc.addIceCandidate(msg.cand); }catch{}
+  }
+}
+
+/* ===== WebRTC datachannel ===== */
+let pc=null, dc=null;
+function dcSend(obj){ if (dc && dc.readyState==="open") dc.send(JSON.stringify(obj)); }
+function wireDC(ch){
+  dc=ch;
+  dc.onopen = async()=>{ await sendCRDTFull(); };
+  dc.onmessage = async(e)=>{ let m; try{ m=JSON.parse(e.data); }catch{ return; } await onPeer(m); };
+}
+async function ensurePeer(isOfferer){
+  if (!pc){
+    pc = new RTCPeerConnection({ iceServers:[{urls:"stun:stun.l.google.com:19302"}] });
+    pc.onicecandidate = (e)=>{
+      if (e.candidate){
+        const to = [...rvPeers][0] || null;
+        rvSend({ t:"ice", to, cand: e.candidate });
+      }
+    };
+    pc.ondatachannel = (e)=> wireDC(e.channel);
+  }
+  if (isOfferer){
+    if (!dc) wireDC(pc.createDataChannel("ulp"));
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const to = [...rvPeers][0];
+    rvSend({ t:"offer", to, sdp: pc.localDescription });
+  }
+}
+function ab2b64(buf){
+  const bytes=new Uint8Array(buf); let bin=""; const step=0x8000;
+  for (let i=0;i<bytes.length;i+=step) bin += String.fromCharCode(...bytes.subarray(i,i+step));
+  return btoa(bin);
+}
+function b642ab(b64){
+  const bin=atob(b64); const out=new Uint8Array(bin.length);
+  for (let i=0;i<bin.length;i++) out[i]=bin.charCodeAt(i);
+  return out.buffer;
+}
+
+async function onPeer(msg){
+  if (msg.t==="CRDT_FULL"){ await crdtMergeFull(msg.state); return; }
+  if (msg.t==="CRDT_DELTA"){ await crdtApplyDelta(msg.delta); return; }
+
+  if (msg.t==="MANIFEST_GET"){
+    const buf = await idbGet(STORE_MANIFESTS, msg.hash);
+    if (buf) dcSend({ t:"MANIFEST_PUT", hash: msg.hash, b64: ab2b64(buf) });
+    return;
+  }
+  if (msg.t==="MANIFEST_PUT"){
+    const buf = b642ab(msg.b64);
+    const h = await sha256Hex(buf);
+    if (h.toLowerCase() === msg.hash.toLowerCase()) await idbPut(STORE_MANIFESTS, msg.hash, buf);
+    return;
+  }
+  if (msg.t==="CHUNK_GET"){
+    const buf = await idbGet(STORE_CHUNKS, msg.hash);
+    if (buf) dcSend({ t:"CHUNK_PUT", hash: msg.hash, b64: ab2b64(buf) });
+    return;
+  }
+  if (msg.t==="CHUNK_PUT"){
+    const buf = b642ab(msg.b64);
+    const h = await sha256Hex(buf);
+    if (h.toLowerCase() === msg.hash.toLowerCase()) await idbPut(STORE_CHUNKS, msg.hash, buf);
+  }
+}
+
+/* ===== CRDT: LWW map (global searchable) ===== */
+const ACTOR = rvId;
+const CRDT_DOC_KEY = "global";
+
+function tsNow(state){ state.clock=(state.clock||0)+1; return {ms:Date.now(), c:state.clock}; }
+function tsCmp(a,b){ if (a.ms!==b.ms) return a.ms-b.ms; return (a.c||0)-(b.c||0); }
+function wins(inc, ex){ if(!ex) return true; const d=tsCmp(inc.ts, ex.ts); if(d!==0) return d>0; return (inc.actor||"")>(ex.actor||""); }
+
+async function crdtLoad(){
+  const s = await idbGet(STORE_CRDT, CRDT_DOC_KEY);
+  if (s) return s;
+  const init = { entries:{}, tombstones:{}, clock:0 };
+  await idbPut(STORE_CRDT, CRDT_DOC_KEY, init);
+  return init;
+}
+async function crdtSave(s){ await idbPut(STORE_CRDT, CRDT_DOC_KEY, s); }
+async function sendCRDTFull(){ const s=await crdtLoad(); dcSend({t:"CRDT_FULL", state:s}); }
+
+async function crdtUpsert(key, value){
+  const s = await crdtLoad();
+  const inc = { value, ts: tsNow(s), actor: ACTOR };
+  const ex = s.entries[key];
+  const exT = s.tombstones[key];
+  if (wins(inc, ex) && (!exT || wins(inc, exT))){
+    s.entries[key]=inc; delete s.tombstones[key];
+    await crdtSave(s);
+    dcSend({ t:"CRDT_DELTA", delta:{ upserts:[{key,value,ts:inc.ts,actor:ACTOR}] }});
+  }
+}
+async function crdtMergeFull(remote){
+  if(!remote) return;
+  const delta={upserts:[], deletes:[]};
+  for(const [k,v] of Object.entries(remote.entries||{})) delta.upserts.push({key:k,value:v.value,ts:v.ts,actor:v.actor});
+  for(const [k,t] of Object.entries(remote.tombstones||{})) delta.deletes.push({key:k,ts:t.ts,actor:t.actor});
+  await crdtApplyDelta(delta);
+}
+async function crdtApplyDelta(delta){
+  const s = await crdtLoad();
+  let changed=false;
+
+  for (const u of (delta.upserts||[])){
+    const inc={value:u.value,ts:u.ts,actor:u.actor};
+    const ex=s.entries[u.key]; const exT=s.tombstones[u.key];
+    if (wins(inc, ex) && (!exT || wins(inc, exT))){
+      s.entries[u.key]=inc; delete s.tombstones[u.key]; changed=true;
+    }
+  }
+  for (const d of (delta.deletes||[])){
+    const inc={ts:d.ts,actor:d.actor};
+    const exT=s.tombstones[d.key];
+    if (wins(inc, exT)){
+      s.tombstones[d.key]=inc; delete s.entries[d.key]; changed=true;
+    }
+  }
+  if (changed) await crdtSave(s);
+}
+
+/* ===== Search UI (global index) ===== */
+async function renderSearch(){
+  const q = document.getElementById("q").value.trim().toLowerCase();
+  const out = document.getElementById("out");
+  if (!q){ out.innerHTML=""; return; }
+
+  const s = await crdtLoad();
+  const entries = Object.entries(s.entries||{}).map(([hash,v])=>[hash,v.value]);
+
+  const hits = entries.filter(([hash, meta])=>{
+    const name = String(meta?.name||"").toLowerCase();
+    const mime = String(meta?.mime||"").toLowerCase();
+    return hash.toLowerCase().includes(q) || name.includes(q) || mime.includes(q);
+  }).slice(0, 25);
+
+  if (!hits.length){
+    out.innerHTML = '<div class="muted">No results yet. Keep this tab open to sync.</div>';
+    return;
+  }
+
+  out.innerHTML = hits.map(([hash, meta])=>{
+    const name = escapeHtml(meta?.name || "(unnamed)");
+    return \`
+      <div class="row">
+        <button data-h="\${hash}">Open</button>
+        <span class="muted">\${name}</span>
+        <span class="muted">sha256:\${hash.slice(0,16)}…</span>
+      </div>\`;
+  }).join("");
+
+  out.querySelectorAll("button[data-h]").forEach(btn=>{
+    btn.onclick = ()=>{
+      const h = btn.getAttribute("data-h");
+      document.getElementById("openInput").value = "sha256:"+h;
+      openFlow("sha256:"+h).catch(e=>alert(e.message));
+    };
+  });
+}
+
+/* ===== Upload/Open ===== */
+async function uploadFlow(file){
+  const chunks=[];
+  let off=0;
+  while(off<file.size){
+    const end=Math.min(off+CHUNK_SIZE, file.size);
+    const buf=await file.slice(off,end).arrayBuffer();
+    const hash=await sha256Hex(buf);
+    await idbPut(STORE_CHUNKS, hash, buf);
+    chunks.push({hash, size:buf.byteLength});
+    off=end;
+  }
+
+  const manifest = { type:"file", name:file.name, mime:file.type||"application/octet-stream", size:file.size,
+    hash_alg:"sha256", chunk_size:CHUNK_SIZE, mirrors:[location.origin], chunks };
+
+  const mBytes = encJson(manifest);
+  const mHash = await sha256Hex(mBytes.buffer);
+  await idbPut(STORE_MANIFESTS, mHash, mBytes.buffer);
+
+  // Optional: publish to server mirror so the world can fetch even without live peers
+  // (Still content-addressed + verifiable.)
+  try{
+    await fetch("/ulp/publish", {
+      method:"POST",
+      headers:{ "Content-Type":"application/octet-stream", "X-ULP-Manifest-Hash": mHash },
+      body: mBytes
+    });
+    // Publish chunks too (best-effort)
+    for (const c of chunks){
+      const b = await idbGet(STORE_CHUNKS, c.hash);
+      if (!b) continue;
+      await fetch("/ulp/publish-chunk", {
+        method:"POST",
+        headers:{ "Content-Type":"application/octet-stream", "X-ULP-Chunk-Hash": c.hash },
+        body: b
+      });
+    }
+  } catch {}
+
+  await crdtUpsert(mHash, { name:file.name, mime:manifest.mime, size:manifest.size, ptr:"sha256:"+mHash, addedAt:Date.now() });
+
+  await rvConnect("m:"+mHash);
+
+  const share = location.origin + location.pathname + "#m=" + mHash;
+  document.getElementById("out").innerHTML =
+    '<div class="row"><a target="_blank" rel="noopener" href="'+share+'">Share link</a><span class="muted">'+share+'</span></div>' +
+    '<div class="muted">Leave this open to seed (always on).</div>';
+}
+
+async function getManifest(hash){
+  const local = await idbGet(STORE_MANIFESTS, hash);
+  if (local) return local;
+
+  if (dc && dc.readyState==="open"){
+    dcSend({ t:"MANIFEST_GET", hash });
+    for (let i=0;i<25;i++){
+      await new Promise(r=>setTimeout(r,80));
+      const got = await idbGet(STORE_MANIFESTS, hash);
+      if (got) return got;
+    }
+  }
+
+  const res = await fetch("/ulp/manifest/sha256/"+hash);
+  if (!res.ok) throw new Error("Manifest unavailable yet.");
+  const buf = await res.arrayBuffer();
+  const h = await sha256Hex(buf);
+  if (h.toLowerCase() !== hash.toLowerCase()) throw new Error("Manifest hash mismatch");
+  await idbPut(STORE_MANIFESTS, hash, buf);
+  return buf;
+}
+
+async function getChunk(hash, mirrors){
+  const local = await idbGet(STORE_CHUNKS, hash);
+  if (local) return local;
+
+  if (dc && dc.readyState==="open"){
+    dcSend({ t:"CHUNK_GET", hash });
+    for (let i=0;i<35;i++){
+      await new Promise(r=>setTimeout(r,80));
+      const got = await idbGet(STORE_CHUNKS, hash);
+      if (got) return got;
+    }
+  }
+
+  // mirror fallback (same-origin plus any mirrors in manifest)
+  const urls = [location.origin, ...(mirrors||[])].filter(Boolean)
+    .map(b=>b.replace(/\\/+\$/,"") + "/ulp/sha256/" + hash);
+
+  const res = await Promise.any(urls.map(u=>fetch(u)));
+  if (!res.ok) throw new Error("Chunk unavailable yet.");
+  const buf = await res.arrayBuffer();
+  const h = await sha256Hex(buf);
+  if (h.toLowerCase() !== hash.toLowerCase()) throw new Error("Chunk hash mismatch");
+  await idbPut(STORE_CHUNKS, hash, buf);
+  return buf;
+}
+
+async function openFlow(input){
+  let s = String(input||"").trim();
+  let hash=null;
+
+  if (s.includes("#m=")){
+    const u = new URL(s, location.href);
+    hash = (u.hash.match(/m=([a-f0-9]{64})/i)||[])[1] || null;
+  } else if (s.startsWith("#m=")){
+    hash = (s.match(/m=([a-f0-9]{64})/i)||[])[1] || null;
+  } else if (s.startsWith("sha256:")){
+    hash = s.slice("sha256:".length);
+  } else if (isHash64(s)){
+    hash = s;
+  }
+
+  if (!hash || !isHash64(hash)) throw new Error("Need a valid sha256 hash.");
+
+  await rvConnect("m:"+hash);
+
+  const mBuf = await getManifest(hash);
+  const manifest = decJson(mBuf);
+
+  const out = document.getElementById("out");
+  out.innerHTML = '<div class="row"><b>'+escapeHtml(manifest.name||"file")+'</b><span class="muted">'+(manifest.size||"")+' bytes</span></div>';
+
+  const mirrors = manifest.mirrors || [];
+  let total=0;
+  const parts=[];
+
+  for (const c of (manifest.chunks||[])){
+    const buf = await getChunk(c.hash, mirrors);
+    const h = await sha256Hex(buf);
+    if (h.toLowerCase() !== c.hash.toLowerCase()) throw new Error("Hash mismatch");
+    parts.push(buf);
+    total += buf.byteLength;
+  }
+
+  const joined = new Uint8Array(total);
+  let o=0; for (const b of parts){ joined.set(new Uint8Array(b), o); o+=b.byteLength; }
+
+  const blob = new Blob([joined], { type: manifest.mime || "application/octet-stream" });
+  const href = URL.createObjectURL(blob);
+
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = manifest.name || "download.bin";
+  a.textContent = "Download";
+  out.appendChild(a);
+
+  if ((manifest.mime||"").startsWith("video/")){
+    const v=document.createElement("video"); v.controls=true; v.src=href; out.appendChild(v);
+  } else if ((manifest.mime||"").startsWith("audio/")){
+    const au=document.createElement("audio"); au.controls=true; au.src=href; out.appendChild(au);
+  }
+
+  await crdtUpsert(hash, { name: manifest.name, mime: manifest.mime, size: manifest.size, ptr:"sha256:"+hash, seenAt:Date.now() });
+}
+
+/* ===== UI wiring ===== */
+document.getElementById("q").addEventListener("input", ()=>renderSearch());
+document.getElementById("uploadBtn").onclick = ()=>{
+  const f=document.getElementById("file"); f.value=""; f.click();
+};
+document.getElementById("file").onchange = async ()=>{
+  const file=document.getElementById("file").files?.[0];
+  if (!file) return;
+  await uploadFlow(file).catch(e=>alert(e.message));
+};
+document.getElementById("openBtn").onclick = async ()=>{
+  const s=document.getElementById("openInput").value.trim();
+  await openFlow(s).catch(e=>alert(e.message));
+};
+
+/* ===== Boot ===== */
+(async function boot(){
+  await registerSW();
+  await rvConnect("global"); // global searchable index
+
+  const m = (location.hash.match(/m=([a-f0-9]{64})/i)||[])[1];
+  if (m){
+    document.getElementById("openInput").value = "sha256:"+m;
+    await openFlow("sha256:"+m).catch(()=>{});
+  }
+})();
+</script>
+</body>
+</html>`;
+
+/* =========================
+   Rendezvous relay (WS)
+   ========================= */
+const rooms = new Map(); // room -> Map<id, ws>
+function roomMap(room){
+  if (!rooms.has(room)) rooms.set(room, new Map());
+  return rooms.get(room);
+}
+function broadcastPeers(room){
+  const r = roomMap(room);
+  const peers = [...r.keys()];
+  const msg = JSON.stringify({ t:"peers", room, peers });
+  for (const ws of r.values()){
+    try{ ws.send(msg); }catch{}
+  }
+}
+function sendTo(room, to, payload){
+  const r = roomMap(room);
+  const ws = r.get(to);
+  if (ws && ws.readyState === ws.OPEN){
+    try{ ws.send(JSON.stringify(payload)); }catch{}
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  const u = url.parse(req.url, true);
+  const method = req.method || "GET";
+
+  // Serve the one HTML
+  if (method === "GET" && (u.pathname === "/" || u.pathname === "/ulp.html")){
+    return send(res, 200, ULP_HTML, { "Content-Type":"text/html; charset=utf-8" });
+  }
+
+  // Serve manifest by hash (mirror)
+  if (method === "GET" && u.pathname?.startsWith("/ulp/manifest/sha256/")){
+    const hash = u.pathname.split("/").pop();
+    if (!safeHex64(hash)) return send(res, 400, "Bad hash");
+    const fp = path.join(MAN_DIR, hash + ".json");
+    if (!fs.existsSync(fp)) return send(res, 404, "Not found");
+    const data = fs.readFileSync(fp);
+    return send(res, 200, data, { "Content-Type":"application/json; charset=utf-8" });
+  }
+
+  // Serve chunk by hash (mirror)
+  if (method === "GET" && u.pathname?.startsWith("/ulp/sha256/")){
+    const hash = u.pathname.split("/").pop();
+    if (!safeHex64(hash)) return send(res, 400, "Bad hash");
+    const fp = path.join(CHUNK_DIR, hash + ".bin");
+    if (!fs.existsSync(fp)) return send(res, 404, "Not found");
+    const data = fs.readFileSync(fp);
+    return send(res, 200, data, { "Content-Type":"application/octet-stream" });
+  }
+
+  // Publish manifest to mirror (optional but powerful)
+  if (method === "POST" && u.pathname === "/ulp/publish"){
+    const hash = (req.headers["x-ulp-manifest-hash"] || "").toString().trim();
+    if (!safeHex64(hash)) return send(res, 400, "Missing/Bad X-ULP-Manifest-Hash");
+
+    const chunks = [];
+    req.on("data", d=>chunks.push(d));
+    req.on("end", ()=>{
+      const buf = Buffer.concat(chunks);
+      const h = sha256Hex(buf);
+      if (h.toLowerCase() !== hash.toLowerCase()) return send(res, 400, "Hash mismatch");
+      const fp = path.join(MAN_DIR, hash + ".json");
+      fs.writeFileSync(fp, buf);
+      return send(res, 200, "OK");
+    });
+    return;
+  }
+
+  // Publish chunk to mirror (optional)
+  if (method === "POST" && u.pathname === "/ulp/publish-chunk"){
+    const hash = (req.headers["x-ulp-chunk-hash"] || "").toString().trim();
+    if (!safeHex64(hash)) return send(res, 400, "Missing/Bad X-ULP-Chunk-Hash");
+
+    const chunks = [];
+    req.on("data", d=>chunks.push(d));
+    req.on("end", ()=>{
+      const buf = Buffer.concat(chunks);
+      const h = sha256Hex(buf);
+      if (h.toLowerCase() !== hash.toLowerCase()) return send(res, 400, "Hash mismatch");
+      const fp = path.join(CHUNK_DIR, hash + ".bin");
+      fs.writeFileSync(fp, buf);
+      return send(res, 200, "OK");
+    });
+    return;
+  }
+
+  return send(res, 404, "Not found");
+});
+
+// WebSocket rendezvous on same server
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  const { pathname } = url.parse(req.url);
+  if (pathname !== "/ulp-rendezvous") return socket.destroy();
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
+});
+
+wss.on("connection", (ws) => {
+  let id = null;
+  let room = null;
+
+  ws.on("message", (raw) => {
+    let msg;
+    try{ msg = JSON.parse(String(raw)); } catch { return; }
+
+    if (msg.t === "join"){
+      id = String(msg.id||"");
+      room = String(msg.room||"global");
+      if (!id) return;
+
+      roomMap(room).set(id, ws);
+      broadcastPeers(room);
+      return;
+    }
+
+    if (!id || !room) return;
+
+    if (msg.t === "offer" || msg.t === "answer" || msg.t === "ice"){
+      const payload = { ...msg, room, from: id };
+      if (msg.to) sendTo(room, msg.to, payload);
+      else {
+        for (const [peerId, peerWs] of roomMap(room).entries()){
+          if (peerId === id) continue;
+          try{ peerWs.send(JSON.stringify(payload)); } catch {}
+        }
+      }
+    }
+  });
+
+  ws.on("close", () => {
+    if (id && room){
+      roomMap(room).delete(id);
+      broadcastPeers(room);
+    }
+  });
+});
+
+server.listen(PORT, () => {
+  console.log("FILEBRIGG ULP running on port", PORT);
+  console.log("Data dir:", DATA_DIR);
+  console.log("Open: http://localhost:" + PORT + "/");
+});
