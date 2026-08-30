@@ -1,0 +1,1 @@
+Trigger Lean FFTM CI after workflow installation.
