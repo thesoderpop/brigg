@@ -3,6 +3,8 @@ name: Lean FFTM Check
 on:
   push:
     branches: ["lean-check-fftm-20260829"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 jobs:
